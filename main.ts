@@ -1,6 +1,9 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { createRequire } from 'node:module';
+
+const { compress } = createRequire(import.meta.url)('./deflate.node') as { compress: (input: Buffer, level: number) => Buffer };
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -195,13 +198,24 @@ function encode(width: number, height: number, rep: ReturnType<typeof representa
   let best: Buffer | null = null;
   let bestSize = Infinity;
   let bestRaw: Buffer | null = null;
+  const ranked: { raw: Buffer, size: number }[] = [];
   for (let mode = 0; mode <= 7; mode++) {
-    // A frequency-ordered palette is useful primarily without prediction.
     const scanlines = filtered(rep.samples, width, height, rep.bpp, mode);
-    for (const strategy of [0, 1]) {
-      const compressed = deflateSync(scanlines, { level: 9, memLevel: 9, strategy });
+    let modeSize = Infinity;
+    for (const compressed of [
+      deflateSync(scanlines, { level: 9, memLevel: 9, strategy: 0 }),
+      deflateSync(scanlines, { level: 9, memLevel: 9, strategy: 1 }),
+    ]) {
+      modeSize = Math.min(modeSize, compressed.length);
       if (compressed.length < bestSize) { best = compressed; bestSize = compressed.length; bestRaw = scanlines; }
     }
+    ranked.push({ raw: scanlines, size: modeSize });
+    ranked.sort((a, b) => a.size - b.size);
+    if (ranked.length > 2) ranked.pop();
+  }
+  for (const { raw } of ranked) {
+    const compressed = compress(raw, 12);
+    if (compressed.length < bestSize) { best = compressed; bestSize = compressed.length; }
   }
   for (const strategy of [0, 1]) {
     const compressed = deflateSync(bestRaw!, { level: 9, memLevel: 8, strategy });
