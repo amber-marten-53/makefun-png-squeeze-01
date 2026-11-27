@@ -119,19 +119,47 @@ function representation(rgba: Buffer) {
   }
   const base = { type, bpp, samples, palette: null as Buffer | null, transparency: null as Buffer | null };
   const palette = paletteFor(rgba);
-  return palette ? [base, palette] : [base];
+  const palettes = palette ? [palette] : [];
+  if (palette) {
+    const counts = new Uint32Array(palette.palette.length / 3);
+    for (const index of palette.samples) counts[index]++;
+    for (const order of ['frequency', 'luminance']) {
+      const indices = Array.from(counts, (_, i) => i);
+      const lum = (i: number) => 299 * palette.palette[3 * i] + 587 * palette.palette[3 * i + 1] + 114 * palette.palette[3 * i + 2];
+      const alpha = (i: number) => palette.transparency?.[i] ?? 255;
+      indices.sort((a, b) => (alpha(a) === 255 ? 1 : 0) - (alpha(b) === 255 ? 1 : 0) || alpha(a) - alpha(b) || (order === 'frequency' ? counts[b] - counts[a] : lum(a) - lum(b)) || a - b);
+      const remap = new Uint8Array(counts.length), plte = Buffer.allocUnsafe(palette.palette.length), trns = Buffer.alloc(counts.length, 255);
+      let lastAlpha = 0;
+      for (let i = 0; i < indices.length; i++) {
+        const old = indices[i];
+        remap[old] = i;
+        palette.palette.copy(plte, i * 3, old * 3, old * 3 + 3);
+        trns[i] = alpha(old);
+        if (trns[i] !== 255) lastAlpha = i + 1;
+      }
+      palettes.push({ type: 3, bpp: 1, samples: Buffer.from(palette.samples.map((i) => remap[i])), palette: plte, transparency: lastAlpha ? trns.subarray(0, lastAlpha) : null });
+    }
+  }
+  return [base, ...palettes];
 }
 
 function filtered(samples: Buffer, width: number, height: number, bpp: number, mode: number): Buffer {
   const stride = width * bpp, rowSize = stride + 1;
   const raw = Buffer.allocUnsafe(height * rowSize);
-  const trial = mode === 5 ? Array.from({ length: 5 }, () => Buffer.allocUnsafe(stride)) : null;
+  const trial = mode >= 5 ? Array.from({ length: 5 }, (_, t) => {
+    const row = Buffer.allocUnsafe(rowSize);
+    row[0] = t;
+    return row;
+  }) : null;
+  const seen = mode === 6 ? new Uint32Array(65536) : null;
+  let stamp = 0;
   for (let y = 0; y < height; y++) {
     const row = y * stride, out = y * rowSize;
     let bestType = mode, bestScore = Infinity;
-    const first = mode === 5 ? 0 : mode, last = mode === 5 ? 4 : mode;
+    const first = mode >= 5 ? 0 : mode, last = mode >= 5 ? 4 : mode;
+    const before = raw.subarray(Math.max(0, out - 32768), out);
     for (let t = first; t <= last; t++) {
-      const target = mode === 5 ? trial![t] : raw.subarray(out + 1, out + rowSize);
+      const target = mode >= 5 ? trial![t].subarray(1) : raw.subarray(out + 1, out + rowSize);
       let score = 0;
       for (let x = 0; x < stride; x++) {
         const left = x >= bpp ? samples[row + x - bpp] : 0;
@@ -142,14 +170,23 @@ function filtered(samples: Buffer, width: number, height: number, bpp: number, m
         target[x] = value;
         if (mode === 5) score += value < 128 ? value : 256 - value;
       }
-      if (mode !== 5 || score < bestScore) {
+      if (mode === 6) {
+        stamp++;
+        for (let x = 1; x < stride; x++) {
+          const pair = (target[x - 1] << 8) | target[x];
+          if (seen![pair] !== stamp) { seen![pair] = stamp; score++; }
+        }
+      } else if (mode === 7) {
+        score = deflateSync(trial![t], { level: 4, memLevel: 8, dictionary: before }).length;
+      }
+      if (mode < 5 || score < bestScore) {
         bestType = t;
         bestScore = score;
-        if (mode !== 5) break;
+        if (mode < 5) break;
       }
     }
     raw[out] = bestType;
-    if (mode === 5) trial![bestType].copy(raw, out + 1);
+    if (mode >= 5) trial![bestType].copy(raw, out);
   }
   return raw;
 }
@@ -157,11 +194,18 @@ function filtered(samples: Buffer, width: number, height: number, bpp: number, m
 function encode(width: number, height: number, rep: ReturnType<typeof representation>[number]): Buffer {
   let best: Buffer | null = null;
   let bestSize = Infinity;
-  for (let mode = 0; mode <= 5; mode++) {
+  let bestRaw: Buffer | null = null;
+  for (let mode = 0; mode <= 7; mode++) {
+    // A frequency-ordered palette is useful primarily without prediction.
     const scanlines = filtered(rep.samples, width, height, rep.bpp, mode);
-    const compressed = deflateSync(scanlines, { level: 9, memLevel: 9 });
-    const size = compressed.length + (rep.palette ? rep.palette.length + (rep.transparency?.length ?? 0) : 0);
-    if (size < bestSize) { best = compressed; bestSize = size; }
+    for (const strategy of [0, 1]) {
+      const compressed = deflateSync(scanlines, { level: 9, memLevel: 9, strategy });
+      if (compressed.length < bestSize) { best = compressed; bestSize = compressed.length; bestRaw = scanlines; }
+    }
+  }
+  for (const strategy of [0, 1]) {
+    const compressed = deflateSync(bestRaw!, { level: 9, memLevel: 8, strategy });
+    if (compressed.length < bestSize) { best = compressed; bestSize = compressed.length; }
   }
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
